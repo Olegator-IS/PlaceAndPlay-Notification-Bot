@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 import os
 import html
 import time
+import re
 import requests
 from urllib.parse import urlparse, urlunparse
 from dotenv import load_dotenv
@@ -15,10 +16,12 @@ from dotenv import load_dotenv
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo,
     KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+    InlineQueryResultArticle, InputTextMessageContent, LinkPreviewOptions,
 )
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, 
-    ContextTypes, MessageHandler, filters, ChosenInlineResultHandler
+    ContextTypes, MessageHandler, filters, ChosenInlineResultHandler,
+    InlineQueryHandler,
 )
 
 from models import UserState, Sport, Place, Event
@@ -81,6 +84,14 @@ EMOJIS = {
 }
 
 
+
+_INLINE_QUERY_RE = re.compile(r'^\s*ev(\d+)(?:d(\d{8}))?(?:_(\d+))?\s*$')
+_RESULT_ID_RE = re.compile(r'^ev(\d+)(?:d(\d{8}))?$')
+
+
+def _iso_from_compact(d):
+    return f"{d[:4]}-{d[4:6]}-{d[6:]}" if d else None
+
 class PlaceAndPlayAppBot:
     """Основной класс Telegram App бота для Place&Play"""
     
@@ -122,6 +133,10 @@ class PlaceAndPlayAppBot:
         # Карточка события отправлена в чат (Mini App shareMessage): запоминаем inline_message_id,
         # чтобы потом обновлять список участников. Нужен /setinlinefeedback в BotFather.
         self.application.add_handler(ChosenInlineResultHandler(self.handle_chosen_inline_result))
+        # Inline-запрос «ev<id>[d<yyyymmdd>][_<inviter>]» — карточка события для «Поделиться».
+        # Раньше его принимал webhook в notification_service, но с выставленным webhook
+        # Telegram не отдаёт апдейты polling-боту, и /start переставал работать.
+        self.application.add_handler(InlineQueryHandler(self.handle_inline_query))
 
         # Обработка данных от веб-приложения
         self.application.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, self.handle_webapp_data))
@@ -132,6 +147,59 @@ class PlaceAndPlayAppBot:
             MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_reject_reason_message)
         )
     
+    async def handle_inline_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Карточка события с кнопкой «Присоединиться» для отправки в чат."""
+        iq = update.inline_query
+        if not iq:
+            return
+        m = _INLINE_QUERY_RE.match(iq.query or "")
+        results = []
+        if m:
+            event_id = int(m.group(1))
+            compact_date = m.group(2)
+            inviter = int(m.group(3)) if m.group(3) else None
+            base = (os.getenv("EVENTS_INTERNAL_BASE_URL") or "").rstrip("/")
+            key = os.getenv("EVENTS_CARD_REGISTER_KEY") or ""
+            if base and key:
+                def _render():
+                    return requests.post(
+                        f"{base}/bot/event-cards/render",
+                        json={"eventId": event_id, "inviterUserId": inviter,
+                              "occurrenceDate": _iso_from_compact(compact_date)},
+                        headers={"X-Internal-Key": key},
+                        timeout=8,
+                    )
+                try:
+                    resp = await asyncio.to_thread(_render)
+                    if resp.ok:
+                        card = resp.json()
+                        button_url = card.get("buttonUrl") or ""
+                        markup = None
+                        if button_url.startswith("https://"):
+                            markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+                                (card.get("buttonText") or "Присоединиться")[:64], url=button_url)]])
+                        results.append(InlineQueryResultArticle(
+                            id=f"ev{event_id}" + (f"d{compact_date}" if compact_date else ""),
+                            title=(card.get("title") or "Place&Play")[:100],
+                            description="Отправить карточку с кнопкой «Присоединиться»",
+                            input_message_content=InputTextMessageContent(
+                                card.get("text") or "",
+                                parse_mode="HTML",
+                                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                            ),
+                            reply_markup=markup,
+                        ))
+                    else:
+                        logger.warning("inline_query: render event=%s -> HTTP %s", event_id, resp.status_code)
+                except Exception as e:
+                    logger.error("inline_query: render failed: %s", e)
+            else:
+                logger.warning("EVENTS_INTERNAL_BASE_URL/EVENTS_CARD_REGISTER_KEY не заданы — inline-карточка недоступна")
+        try:
+            await iq.answer(results, cache_time=0, is_personal=True)
+        except Exception as e:
+            logger.error("answerInlineQuery failed: %s", e)
+
     async def handle_chosen_inline_result(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Пользователь отправил карточку события в чат — регистрируем её в Events-Service."""
         chosen = update.chosen_inline_result
@@ -142,12 +210,11 @@ class PlaceAndPlayAppBot:
             "CHOSEN_INLINE_RESULT result_id=%s inline_message_id=%s from=%s",
             chosen.result_id, chosen.inline_message_id, chosen.from_user.id if chosen.from_user else None,
         )
-        if not chosen.result_id.startswith("ev") or not chosen.inline_message_id:
+        rm = _RESULT_ID_RE.match(chosen.result_id or "")
+        if not rm or not chosen.inline_message_id:
             return
-        try:
-            event_id = int(chosen.result_id[2:])
-        except ValueError:
-            return
+        event_id = int(rm.group(1))
+        occurrence_date = _iso_from_compact(rm.group(2))
         base = (os.getenv("EVENTS_INTERNAL_BASE_URL") or "").rstrip("/")
         key = os.getenv("EVENTS_CARD_REGISTER_KEY") or ""
         if not base or not key:
@@ -159,6 +226,7 @@ class PlaceAndPlayAppBot:
                 f"{base}/bot/event-cards",
                 json={
                     "eventId": event_id,
+                    "occurrenceDate": occurrence_date,
                     "inlineMessageId": chosen.inline_message_id,
                     "telegramUserId": chosen.from_user.id if chosen.from_user else None,
                 },
