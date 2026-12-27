@@ -35,6 +35,10 @@ if not TELEGRAM_BOT_TOKEN:
 # Это избегает проблем с event loop в Flask
 TELEGRAM_API_URL = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
+# Бот для клубов (@placeandplay_agent_bot). Пока не задан, клубные сообщения идут основным ботом.
+CLUB_BOT_TOKEN = os.getenv('CLUB_BOT_TOKEN', '').strip()
+CLUB_API_URL = f"https://api.telegram.org/bot{CLUB_BOT_TOKEN}" if CLUB_BOT_TOKEN else TELEGRAM_API_URL
+
 # Карточки «Присоединиться» должен готовить именно бот, из которого открывается Mini App
 # (placeandplay_notification_bot). Если переменная не задана — используем основной токен.
 SHARE_CARD_BOT_TOKEN = os.getenv('SHARE_CARD_BOT_TOKEN') or TELEGRAM_BOT_TOKEN
@@ -61,7 +65,8 @@ def check_api_key(f):
 
 def send_telegram_message(chat_id: int, message: str, parse_mode: str = 'HTML',
                           disable_web_page_preview: bool = True,
-                          reply_markup: Optional[Dict] = None) -> bool:
+                          reply_markup: Optional[Dict] = None,
+                          api_url: str = TELEGRAM_API_URL) -> bool:
     """
     Отправка сообщения в Telegram (синхронный метод через requests)
     
@@ -75,7 +80,7 @@ def send_telegram_message(chat_id: int, message: str, parse_mode: str = 'HTML',
         True если сообщение отправлено успешно, False в противном случае
     """
     try:
-        url = f"{TELEGRAM_API_URL}/sendMessage"
+        url = f"{api_url}/sendMessage"
         payload = {
             "chat_id": chat_id,
             "text": message,
@@ -93,7 +98,8 @@ def send_telegram_message(chat_id: int, message: str, parse_mode: str = 'HTML',
         logger.info(f"Сообщение отправлено в чат {chat_id}")
         return True
     except requests.exceptions.RequestException as e:
-        logger.error(f"Ошибка отправки сообщения в Telegram: {e}")
+        # Текст исключения содержит URL с токеном бота, поэтому пишем только тип
+        logger.error(f"Ошибка отправки сообщения в Telegram: {type(e).__name__}")
         if hasattr(e, 'response') and e.response is not None:
             logger.error(f"Ответ Telegram: {e.response.text}")
         return False
@@ -165,7 +171,15 @@ def send_notification():
             reply_markup = None
         
         # Отправляем сообщение
-        success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup)
+        if data.get('audience') == 'club':
+            success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup,
+                                            api_url=CLUB_API_URL)
+            if not success and CLUB_API_URL != TELEGRAM_API_URL:
+                # Клуб не нажимал Start в клубном боте: лучше доставить основным, чем потерять
+                logger.warning(f"Клубный бот не смог написать в чат {chat_id}, отправляю основным")
+                success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup)
+        else:
+            success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup)
         
         if success:
             return jsonify({
