@@ -644,6 +644,10 @@ class PlaceAndPlayAppBot:
         query = update.callback_query
         data = query.data or ""
 
+        if data.startswith(("rcpt_ok:", "rcpt_no:", "rcpt_cancel:")):
+            await self.handle_receipt_callback(query, context)
+            return
+
         if data.startswith("reg_ok:") or data.startswith("reg_no:") or data.startswith("reg_cancel:"):
             await self.handle_registration_callback(query, context)
             return
@@ -909,6 +913,131 @@ class PlaceAndPlayAppBot:
                 "started_at": time.time(),
             }
 
+    # ---------- чеки участников ----------
+
+    @staticmethod
+    def _receipt_keyboard(event_id: int, participant_id: int) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Принять", callback_data=f"rcpt_ok:{event_id}:{participant_id}"),
+            InlineKeyboardButton("❌ Отклонить", callback_data=f"rcpt_no:{event_id}:{participant_id}"),
+        ]])
+
+    def _send_receipt_decision(self, event_id: int, participant_id: int, accepted: bool,
+                               telegram_chat_id: int, reason: Optional[str] = None):
+        """Возвращает (HTTP-статус, сообщение сервера). Статус 0: сервис недоступен."""
+        url = f"{self._events_service_url()}/events/club-bot/receipt-decision"
+        payload = {"eventId": event_id, "participantId": participant_id, "accepted": accepted,
+                   "telegramChatId": telegram_chat_id}
+        if reason:
+            payload["reason"] = reason
+        logger.info(f"Club bot receipt decision: accepted={accepted} event_id={event_id}")
+        try:
+            response = requests.post(url, json=payload, headers=self._events_bot_headers(), timeout=30)
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Events Service недоступен: {type(e).__name__}")
+            return 0, ""
+        try:
+            message = response.json().get("message")
+        except Exception:
+            message = ""
+        logger.info(f"Receipt decision status={response.status_code} event_id={event_id}")
+        return response.status_code, message
+
+    async def _restore_receipt_buttons(self, context, chat_id: int, pending: dict):
+        try:
+            await context.bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=pending["original_message_id"],
+                reply_markup=self._receipt_keyboard(pending["event_id"], pending["participant_id"]))
+        except Exception as e:
+            logger.warning(f"Не удалось вернуть кнопки чека: {e}")
+
+    async def _show_receipt_result(self, context, chat_id: int, pending: dict, header: str):
+        """Пишет решение над чеком и убирает кнопки. У фото меняется подпись, не текст."""
+        message_id = pending["original_message_id"]
+        details = (pending.get("original_text") or "").split("Проверьте и подтвердите")[0].strip()
+        text = f"{header}\n\n{details}" if details else header
+        try:
+            if pending.get("is_photo"):
+                await context.bot.edit_message_caption(
+                    chat_id=chat_id, message_id=message_id, caption=text[:1024], parse_mode="HTML",
+                    reply_markup=None)
+            else:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id, message_id=message_id, text=text, parse_mode="HTML", reply_markup=None)
+        except Exception as e:
+            logger.warning(f"Не удалось обновить сообщение о чеке: {e}")
+            await context.bot.send_message(
+                chat_id=chat_id, text=header, parse_mode="HTML", reply_to_message_id=message_id)
+
+    async def _report_receipt_failure(self, context, chat_id: int, pending: dict, status: int, message: str):
+        reason = message or ("Сервис временно недоступен. Попробуйте ещё раз." if status == 0 else "Ошибка сервера")
+        await context.bot.send_message(
+            chat_id=chat_id, text=f"❌ Не удалось обработать чек.\n{html.escape(reason)}", parse_mode="HTML",
+            reply_to_message_id=pending["original_message_id"])
+        # Кнопки возвращаем, только если повтор имеет смысл.
+        if status == 0 or status == 401 or status >= 500:
+            await self._restore_receipt_buttons(context, chat_id, pending)
+
+    async def handle_receipt_callback(self, query, context: ContextTypes.DEFAULT_TYPE):
+        parts = (query.data or "").split(":")
+        if len(parts) != 3 or not (parts[1].isdigit() and parts[2].isdigit()) or query.message is None:
+            await query.answer("Некорректные данные чека", show_alert=True)
+            return
+
+        action, event_id, participant_id = parts[0], int(parts[1]), int(parts[2])
+        chat_id = query.message.chat_id
+
+        if action == "rcpt_cancel":
+            await query.answer("Отменено")
+            pending = self.pending_rejects.pop(chat_id, None)
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+            if pending and pending.get("participant_id") is not None:
+                await self._restore_receipt_buttons(context, chat_id, pending)
+            return
+
+        is_photo = bool(query.message.photo)
+        pending = {
+            "event_id": event_id,
+            "participant_id": participant_id,
+            "original_message_id": query.message.message_id,
+            "original_text": (query.message.caption_html if is_photo else query.message.text_html) or "",
+            "is_photo": is_photo,
+            "started_at": time.time(),
+        }
+        await query.answer("Принимаем…" if action == "rcpt_ok" else "Укажите причину отклонения")
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        if action == "rcpt_ok":
+            status, message = await asyncio.to_thread(
+                self._send_receipt_decision, event_id, participant_id, True, chat_id)
+            if status == 200:
+                await self._show_receipt_result(context, chat_id, pending, "✅ Оплата принята.")
+            else:
+                await self._report_receipt_failure(context, chat_id, pending, status, message)
+            return
+
+        # Ждали причину по другому чеку: возвращаем ему кнопки.
+        previous = self.pending_rejects.get(chat_id)
+        if previous and previous.get("participant_id") is not None:
+            await self._restore_receipt_buttons(context, chat_id, previous)
+        prompt = await context.bot.send_message(
+            chat_id=chat_id,
+            text="✏️ Напишите причину отклонения <b>одним сообщением</b>.\nОна будет отправлена участнику.",
+            parse_mode="HTML",
+            reply_to_message_id=pending["original_message_id"],
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Отмена", callback_data=f"rcpt_cancel:{event_id}:{participant_id}")
+            ]]),
+        )
+        pending["prompt_message_id"] = prompt.message_id
+        self.pending_rejects[chat_id] = pending
+
     async def handle_reject_reason_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not update.message or not update.effective_chat:
             return
@@ -921,6 +1050,21 @@ class PlaceAndPlayAppBot:
         reason = (update.message.text or "").strip()
         if not reason:
             await update.message.reply_text("Пожалуйста, напишите причину отклонения текстом.")
+            return
+
+        if pending.get("participant_id") is not None:
+            self.pending_rejects.pop(chat_id, None)
+            status, message = await asyncio.to_thread(
+                self._send_receipt_decision, pending["event_id"], pending["participant_id"], False, chat_id, reason)
+            if status == 200:
+                try:
+                    await context.bot.delete_message(chat_id=chat_id, message_id=pending["prompt_message_id"])
+                except Exception:
+                    pass
+                await self._show_receipt_result(
+                    context, chat_id, pending, f"❌ Чек отклонён.\nПричина: {html.escape(reason)}")
+            else:
+                await self._report_receipt_failure(context, chat_id, pending, status, message)
             return
 
         event_id = pending["event_id"]
