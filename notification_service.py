@@ -66,7 +66,8 @@ def check_api_key(f):
 def send_telegram_message(chat_id: int, message: str, parse_mode: str = 'HTML',
                           disable_web_page_preview: bool = True,
                           reply_markup: Optional[Dict] = None,
-                          api_url: str = TELEGRAM_API_URL) -> bool:
+                          api_url: str = TELEGRAM_API_URL,
+                          photo_url: Optional[str] = None) -> bool:
     """
     Отправка сообщения в Telegram (синхронный метод через requests)
     
@@ -80,6 +81,18 @@ def send_telegram_message(chat_id: int, message: str, parse_mode: str = 'HTML',
         True если сообщение отправлено успешно, False в противном случае
     """
     try:
+        # Картинка с подписью и кнопками. Не получилось (формат, размер) - шлём обычный текст.
+        if photo_url and len(message) <= 1024:
+            photo = {"chat_id": chat_id, "photo": photo_url, "caption": message, "parse_mode": parse_mode}
+            if reply_markup:
+                photo["reply_markup"] = reply_markup
+            try:
+                requests.post(f"{api_url}/sendPhoto", json=photo, timeout=20).raise_for_status()
+                logger.info(f"Фото отправлено в чат {chat_id}")
+                return True
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"Фото не отправилось ({type(e).__name__}), отправляю текстом")
+
         url = f"{api_url}/sendMessage"
         payload = {
             "chat_id": chat_id,
@@ -170,14 +183,19 @@ def send_notification():
         if reply_markup is not None and not isinstance(reply_markup, dict):
             reply_markup = None
         
+        photo_url = data.get('photo_url')
+        if not (isinstance(photo_url, str) and photo_url.startswith('https://')):
+            photo_url = None
+
         # Отправляем сообщение
         if data.get('audience') == 'club':
             success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup,
-                                            api_url=CLUB_API_URL)
+                                            api_url=CLUB_API_URL, photo_url=photo_url)
             if not success and CLUB_API_URL != TELEGRAM_API_URL:
                 # Клуб не нажимал Start в клубном боте: лучше доставить основным, чем потерять
                 logger.warning(f"Клубный бот не смог написать в чат {chat_id}, отправляю основным")
-                success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup)
+                success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup,
+                                                photo_url=photo_url)
         else:
             success = send_telegram_message(chat_id, message, parse_mode, disable_preview, reply_markup)
         
