@@ -648,7 +648,7 @@ class PlaceAndPlayAppBot:
             await self.handle_receipt_callback(query, context)
             return
 
-        if data.startswith("reg_ok:") or data.startswith("reg_no:") or data.startswith("reg_cancel:"):
+        if data.startswith(("reg_ok:", "reg_no:", "reg_cancel:", "pay_ok:", "pay_no:", "pay_cancel:")):
             await self.handle_registration_callback(query, context)
             return
 
@@ -684,10 +684,11 @@ class PlaceAndPlayAppBot:
         else:
             await query.edit_message_text("❌ Неизвестная команда.")
 
-    def _registration_keyboard(self, event_id: int) -> InlineKeyboardMarkup:
+    def _registration_keyboard(self, event_id: int, kind: str = "reg") -> InlineKeyboardMarkup:
+        """kind: reg (заявка на регистрацию) или pay (оплата участия)."""
         return InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Подтвердить", callback_data=f"reg_ok:{event_id}"),
-            InlineKeyboardButton("❌ Отклонить", callback_data=f"reg_no:{event_id}"),
+            InlineKeyboardButton("✅ Подтвердить", callback_data=f"{kind}_ok:{event_id}"),
+            InlineKeyboardButton("❌ Отклонить", callback_data=f"{kind}_no:{event_id}"),
         ]])
 
     def _events_service_url(self) -> str:
@@ -723,7 +724,8 @@ class PlaceAndPlayAppBot:
         if not text:
             return ""
         lines = [ln.rstrip() for ln in text.splitlines()]
-        while lines and (not lines[0].strip() or "Новое бронирование" in lines[0]):
+        headers = ("Новое бронирование", "Все участники оплатили участие", "Оплата организатором за всех")
+        while lines and (not lines[0].strip() or any(header in lines[0] for header in headers)):
             lines.pop(0)
         cut_markers = (
             "Нажмите кнопку",
@@ -737,16 +739,18 @@ class PlaceAndPlayAppBot:
             kept.append(ln)
         return "\n".join(kept).strip()
 
-    def _format_decision_text(self, approved: bool, reason: Optional[str], original_text: str) -> str:
+    def _format_decision_text(self, approved: bool, reason: Optional[str], original_text: str,
+                              kind: str = "reg") -> str:
         if approved:
-            header = "✅ Заявка подтверждена. Статус: ожидает оплаты."
+            header = ("✅ Оплата подтверждена. Статус: оплачено - подтверждено." if kind == "pay"
+                      else "✅ Заявка подтверждена. Статус: ожидает оплаты.")
         else:
             header = "❌ Заявка отклонена."
             if reason:
                 header += f"\nПричина: {html.escape(reason)}"
         booking = self._extract_booking_details(original_text)
         if booking:
-            return f"{header}\n\n{booking}"
+            return f"{header}\n\n{html.escape(booking, quote=False)}"
         return header
 
     async def _show_registration_result(
@@ -758,8 +762,9 @@ class PlaceAndPlayAppBot:
         approved: bool,
         reason: Optional[str] = None,
         fallback_reply_to: Optional[int] = None,
+        kind: str = "reg",
     ):
-        text = self._format_decision_text(approved, reason, original_text)
+        text = self._format_decision_text(approved, reason, original_text, kind)
         if original_message_id:
             try:
                 await context.bot.edit_message_text(
@@ -779,13 +784,16 @@ class PlaceAndPlayAppBot:
             reply_to_message_id=fallback_reply_to or original_message_id,
         )
 
-    def _send_registration_decision(self, event_id: int, action: str, telegram_chat_id: int, reason: Optional[str] = None):
+    def _send_registration_decision(self, event_id: int, action: str, telegram_chat_id: int, reason: Optional[str] = None,
+                                    kind: str = "reg"):
         url = f"{self._events_service_url()}/events/club-bot/registration-decision"
         payload = {
             "eventId": event_id,
             "action": action,
             "telegramChatId": telegram_chat_id,
         }
+        if kind == "pay":
+            payload["stage"] = "payment"
         if reason:
             payload["reason"] = reason
         logger.info(f"Club bot registration decision: {action} event_id={event_id} chat_id={telegram_chat_id} url={url}")
@@ -811,6 +819,7 @@ class PlaceAndPlayAppBot:
 
     async def handle_registration_callback(self, query, context: ContextTypes.DEFAULT_TYPE):
         data = query.data or ""
+        kind, _, action = data.split(":", 1)[0].partition("_")
         event_id = self._parse_event_id(data)
         chat_id = query.message.chat_id if query.message else None
         original_message_id = query.message.message_id if query.message else None
@@ -819,7 +828,7 @@ class PlaceAndPlayAppBot:
             await query.answer("Некорректные данные заявки", show_alert=True)
             return
 
-        if data.startswith("reg_cancel:"):
+        if action == "cancel":
             await query.answer("Отменено")
             pending = self.pending_rejects.get(chat_id)
             original_id = pending.get("original_message_id") if pending else original_message_id
@@ -833,13 +842,13 @@ class PlaceAndPlayAppBot:
                     await context.bot.edit_message_reply_markup(
                         chat_id=chat_id,
                         message_id=original_id,
-                        reply_markup=self._registration_keyboard(event_id),
+                        reply_markup=self._registration_keyboard(event_id, kind),
                     )
                 except Exception as e:
                     logger.warning(f"Не удалось вернуть кнопки заявки {event_id}: {e}")
             return
 
-        if data.startswith("reg_ok:"):
+        if action == "ok":
             await query.answer("Подтверждаем…")
             original_text = query.message.text or query.message.caption or ""
             try:
@@ -847,7 +856,7 @@ class PlaceAndPlayAppBot:
             except Exception:
                 pass
             try:
-                status, message = self._send_registration_decision(event_id, "approve", chat_id)
+                status, message = self._send_registration_decision(event_id, "approve", chat_id, kind=kind)
             except Exception as e:
                 logger.error(f"Ошибка подтверждения заявки {event_id}: {e}")
                 await context.bot.send_message(chat_id=chat_id, text="❌ Не удалось подтвердить заявку. Попробуйте ещё раз.")
@@ -855,7 +864,7 @@ class PlaceAndPlayAppBot:
                     await context.bot.edit_message_reply_markup(
                         chat_id=chat_id,
                         message_id=original_message_id,
-                        reply_markup=self._registration_keyboard(event_id),
+                        reply_markup=self._registration_keyboard(event_id, kind),
                     )
                 except Exception:
                     pass
@@ -868,6 +877,7 @@ class PlaceAndPlayAppBot:
                     original_message_id,
                     original_text,
                     approved=True,
+                    kind=kind,
                 )
             else:
                 await context.bot.send_message(
@@ -881,13 +891,13 @@ class PlaceAndPlayAppBot:
                         await context.bot.edit_message_reply_markup(
                             chat_id=chat_id,
                             message_id=original_message_id,
-                            reply_markup=self._registration_keyboard(event_id),
+                            reply_markup=self._registration_keyboard(event_id, kind),
                         )
                     except Exception:
                         pass
             return
 
-        if data.startswith("reg_no:"):
+        if action == "no":
             await query.answer("Укажите причину отклонения")
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
@@ -902,11 +912,12 @@ class PlaceAndPlayAppBot:
                 parse_mode="HTML",
                 reply_to_message_id=original_message_id,
                 reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("Отмена", callback_data=f"reg_cancel:{event_id}")
+                    InlineKeyboardButton("Отмена", callback_data=f"{kind}_cancel:{event_id}")
                 ]]),
             )
             self.pending_rejects[chat_id] = {
                 "event_id": event_id,
+                "kind": kind,
                 "original_message_id": original_message_id,
                 "original_text": query.message.text or query.message.caption or "",
                 "prompt_message_id": prompt.message_id,
@@ -1068,11 +1079,12 @@ class PlaceAndPlayAppBot:
             return
 
         event_id = pending["event_id"]
+        kind = pending.get("kind", "reg")
         original_message_id = pending.get("original_message_id")
         original_text = pending.get("original_text") or ""
         prompt_message_id = pending.get("prompt_message_id")
         try:
-            status, message = self._send_registration_decision(event_id, "reject", chat_id, reason)
+            status, message = self._send_registration_decision(event_id, "reject", chat_id, reason, kind=kind)
         except Exception as e:
             logger.error(f"Ошибка отклонения заявки {event_id}: {e}")
             await update.message.reply_text("❌ Не удалось отклонить заявку. Попробуйте ещё раз или напишите причину повторно.")
@@ -1093,6 +1105,7 @@ class PlaceAndPlayAppBot:
                 approved=False,
                 reason=reason,
                 fallback_reply_to=update.message.message_id,
+                kind=kind,
             )
         else:
             await update.message.reply_text(
@@ -1103,7 +1116,7 @@ class PlaceAndPlayAppBot:
                 await context.bot.edit_message_reply_markup(
                     chat_id=chat_id,
                     message_id=original_message_id,
-                    reply_markup=self._registration_keyboard(event_id),
+                    reply_markup=self._registration_keyboard(event_id, kind),
                 )
             except Exception:
                 pass
